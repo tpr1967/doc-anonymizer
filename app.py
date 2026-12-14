@@ -18,8 +18,8 @@ class AnonymizerApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         root.title("Local anonymizer")
-        root.geometry("760x680")
-        root.minsize(640, 560)
+        root.geometry("760x760")
+        root.minsize(640, 620)
 
         self.files: list[Path] = []
         self.output_dir = tk.StringVar(value=str(default_output_dir()))
@@ -32,8 +32,9 @@ class AnonymizerApp:
         ttk.Label(
             frame,
             text=(
-                "Removes names you list, plus emails, phone numbers, and SSNs, "
-                "and writes new files on this computer. Nothing is uploaded."
+                "Finds personal names, company names, street addresses, emails, phone numbers, "
+                "SSNs, and similar IDs on this computer. Nothing is uploaded. Type a client or "
+                "firm name when that name must be removed even if detection misses it."
             ),
             wraplength=720,
         ).grid(row=0, column=0, sticky="ew", pady=(0, 8))
@@ -54,21 +55,28 @@ class AnonymizerApp:
             frame,
             3,
             "Other names to remove",
-            "People, projects, addresses, or matter names. One per line.",
+            "Matter names, project names, or any spelling the detector should not miss. One per line.",
         )
 
+        self.detect_names = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            frame,
+            text="Automatically detect personal names and company names",
+            variable=self.detect_names,
+        ).grid(row=4, column=0, sticky="w", pady=(4, 0))
+
         buttons = ttk.Frame(frame)
-        buttons.grid(row=4, column=0, sticky="ew", pady=(8, 4))
+        buttons.grid(row=5, column=0, sticky="ew", pady=(8, 4))
         ttk.Button(buttons, text="Add files", command=self.add_files).pack(side=tk.LEFT)
         ttk.Button(buttons, text="Clear files", command=self.clear_files).pack(side=tk.LEFT, padx=6)
         ttk.Button(buttons, text="Choose output folder", command=self.choose_output).pack(side=tk.LEFT)
 
         self.file_list = tk.Listbox(frame, height=5)
-        self.file_list.grid(row=5, column=0, sticky="nsew", pady=4)
-        frame.rowconfigure(5, weight=1)
+        self.file_list.grid(row=6, column=0, sticky="nsew", pady=4)
+        frame.rowconfigure(6, weight=1)
 
         output = ttk.Frame(frame)
-        output.grid(row=6, column=0, sticky="ew", pady=4)
+        output.grid(row=7, column=0, sticky="ew", pady=4)
         output.columnconfigure(1, weight=1)
         ttk.Label(output, text="Output folder").grid(row=0, column=0, sticky="w")
         ttk.Entry(output, textvariable=self.output_dir).grid(row=0, column=1, sticky="ew", padx=6)
@@ -77,11 +85,11 @@ class AnonymizerApp:
             row=1, column=1, sticky="ew", padx=6, pady=(4, 0)
         )
 
-        ttk.Button(frame, text="Anonymize", command=self.anonymize).grid(row=7, column=0, sticky="e", pady=8)
+        ttk.Button(frame, text="Anonymize", command=self.anonymize).grid(row=8, column=0, sticky="e", pady=8)
         self.status = tk.Text(frame, height=8, wrap=tk.WORD)
-        self.status.grid(row=8, column=0, sticky="nsew")
+        self.status.grid(row=9, column=0, sticky="nsew")
         self.status.configure(state=tk.DISABLED)
-        frame.rowconfigure(8, weight=1)
+        frame.rowconfigure(9, weight=1)
 
     def _box(self, parent: ttk.Frame, row: int, title: str, hint: str) -> tk.Text:
         wrapper = ttk.LabelFrame(parent, text=title, padding=6)
@@ -127,6 +135,7 @@ class AnonymizerApp:
                 parse_blocks(self.clients.get("1.0", tk.END)),
                 parse_blocks(self.firms.get("1.0", tk.END)),
                 flatten_blocks(self.terms.get("1.0", tk.END)),
+                detect_names=self.detect_names.get(),
             )
             report = run(self.files, Path(self.output_dir.get()), anonymizer, pdf_password=password)
         except Exception as exc:  # noqa: BLE001 - show the reason in the window
@@ -162,7 +171,9 @@ class AnonymizerApp:
         if blocked:
             lines.append("\nAt least one file is not safe to upload.")
         else:
-            lines.append("\nYou can upload the anonymized copies. Do not upload the originals or the private key.")
+            lines.append(
+                "\nRead each copy before you upload it. Do not upload the originals or the private key."
+            )
         self._set_status("\n".join(lines) + "\n")
 
     def _set_status(self, text: str) -> None:

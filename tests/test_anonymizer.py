@@ -1,4 +1,5 @@
 import io
+import re
 import textwrap
 import unittest
 import zipfile
@@ -105,7 +106,7 @@ class AnonymizerTests(unittest.TestCase):
             report = run(
                 [source],
                 root / "out",
-                Anonymizer([["Contoso", "Contoso Ltd"]], [["Fabrikam Legal"]], ["Jordan Lee"]),
+                Anonymizer([["Contoso", "Contoso Ltd"]], [["Fabrikam Legal"]], ["Jordan Lee"], detect_names=False),
             )
             self.assertEqual(source.read_bytes(), original)
             result = report.results[0]
@@ -129,7 +130,7 @@ class AnonymizerTests(unittest.TestCase):
             report = run(
                 [source],
                 root / "out",
-                Anonymizer([["Contoso"]], [["Fabrikam Legal"]], []),
+                Anonymizer([["Contoso"]], [["Fabrikam Legal"]], [], detect_names=False),
             )
             result = report.results[0]
             self.assertTrue(result.passed_text_check, result.text_leftovers)
@@ -152,7 +153,7 @@ class AnonymizerTests(unittest.TestCase):
             second = root / "b.txt"
             first.write_text("firm,email\nContoso,jordan@contoso.com\n", encoding="utf-8")
             second.write_text("Reach jordan@contoso.com or (555) 010-0199.\n", encoding="utf-8")
-            report = run([first, second], root / "out", Anonymizer([["Contoso"]], [], []))
+            report = run([first, second], root / "out", Anonymizer([["Contoso"]], [], [], detect_names=False))
             csv_text = report.results[0].output.read_text(encoding="utf-8")
             txt_text = report.results[1].output.read_text(encoding="utf-8")
             self.assertIn("[EMAIL_1]", csv_text)
@@ -169,7 +170,7 @@ class AnonymizerTests(unittest.TestCase):
             report = run(
                 [source],
                 root / "out",
-                Anonymizer([["Contoso"]], [["Fabrikam Legal"]], []),
+                Anonymizer([["Contoso"]], [["Fabrikam Legal"]], [], detect_names=False),
             )
             result = report.results[0]
             self.assertTrue(result.passed_text_check, result.text_leftovers)
@@ -180,6 +181,50 @@ class AnonymizerTests(unittest.TestCase):
             self.assertIn("[SSN_1]", text)
             self.assertNotIn("Contoso", text)
             self.assertNotIn("123-45-6789", text)
+
+    def test_detects_people_and_companies_without_a_typed_list(self) -> None:
+        anonymizer = Anonymizer([], [], [], detect_names=True)
+        text = anonymizer.anonymize_text(
+            "John Smith met Mary Johnson at Microsoft headquarters. SSN 123-45-6789."
+        )
+        self.assertNotIn("John Smith", text)
+        self.assertNotIn("Mary Johnson", text)
+        self.assertNotIn("Microsoft", text)
+        self.assertNotIn("123-45-6789", text)
+        self.assertIn("[PERSON_1]", text)
+        self.assertIn("[PERSON_2]", text)
+        self.assertIn("[ORG_1]", text)
+        self.assertIn("[SSN_1]", text)
+        again = anonymizer.anonymize_text("John Smith called Microsoft.")
+        person = re.search(r"\[PERSON_\d+\]", again)
+        self.assertIsNotNone(person)
+        self.assertIn(person.group(0), text)
+        self.assertIn("[ORG_1]", again)
+
+    def test_detects_addresses_and_labeled_ids_without_a_typed_list(self) -> None:
+        anonymizer = Anonymizer([], [], [], detect_names=False)
+        text = anonymizer.anonymize_text(
+            "Mail it to 742 Evergreen Terrace, Springfield, IL 62704. "
+            "P.O. Box 18 is closed. "
+            "DOB: 03/15/1980. Invoice date 03/15/2024 stays. "
+            "Account number 99887766. Routing number 021000021. "
+            "EIN 12-3456789. Card 4111111111111111."
+        )
+        self.assertNotIn("742 Evergreen Terrace", text)
+        self.assertNotIn("62704", text)
+        self.assertNotIn("P.O. Box 18", text)
+        self.assertNotIn("03/15/1980", text)
+        self.assertIn("03/15/2024", text)
+        self.assertNotIn("99887766", text)
+        self.assertNotIn("021000021", text)
+        self.assertNotIn("12-3456789", text)
+        self.assertNotIn("4111111111111111", text)
+        self.assertIn("[ADDRESS_", text)
+        self.assertIn("[DOB_1]", text)
+        self.assertIn("[ACCOUNT_1]", text)
+        self.assertIn("[ROUTING_1]", text)
+        self.assertIn("[EIN_1]", text)
+        self.assertIn("[CARD_1]", text)
 
     def test_short_term_is_rejected(self) -> None:
         with self.assertRaises(ValueError):

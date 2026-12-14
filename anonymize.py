@@ -17,6 +17,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Anonymize spreadsheets and documents on this computer. "
+            "Names, companies, addresses, and common IDs are detected locally. "
             "Originals are not modified. Files are not uploaded."
         )
     )
@@ -55,6 +56,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Password for an encrypted PDF. Used only in memory and not saved.",
     )
+    parser.add_argument(
+        "--no-auto",
+        action="store_true",
+        help=(
+            "Do not detect personal names and company names automatically. "
+            "Addresses, emails, phone numbers, and other IDs are still removed."
+        ),
+    )
     return parser
 
 
@@ -70,7 +79,9 @@ def main(argv: list[str] | None = None) -> int:
         firm_groups.extend(file_firms)
         terms.extend(file_terms)
     try:
-        anonymizer = Anonymizer(client_groups, firm_groups, terms)
+        anonymizer = Anonymizer(
+            client_groups, firm_groups, terms, detect_names=not args.no_auto
+        )
         report = run(
             args.paths,
             args.output or default_output_dir(),
@@ -99,7 +110,10 @@ def main(argv: list[str] | None = None) -> int:
             failed = True
             print("  Text was cleaned, but a listed name is still outside the text. Do not upload this output.")
         else:
-            print("  Text check passed for the names, emails, phone numbers, and SSNs it looks for.")
+            print(
+                "  Listed names, emails, phone numbers, and SSNs were checked. "
+                "Read the copy before you upload it."
+            )
         for warning in result.warnings:
             print(f"  Note: {warning}")
     print()

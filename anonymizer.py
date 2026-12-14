@@ -22,6 +22,53 @@ PHONE_RE = re.compile(
     r"(?<!\w)(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}(?!\w)"
 )
 SSN_RE = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
+EIN_RE = re.compile(r"(?<!\d)\d{2}-\d{7}(?!\d)")
+CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+_STREET_SUFFIX = (
+    r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|"
+    r"Place|Pl|Way|Terrace|Ter|Circle|Cir|Highway|Hwy|Parkway|Pkwy|Trail|Trl)"
+)
+_STATE = (
+    r"(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|"
+    r"MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|"
+    r"WV|WI|WY|DC)"
+)
+_CITY_STATE_ZIP = rf"(?:,?\s+[A-Za-z][A-Za-z .'-]{{1,40}},\s*{_STATE}\s+\d{{5}}(?:-\d{{4}})?)"
+ADDRESS_RE = re.compile(
+    rf"(?<!\w)\d{{1,6}}\s+(?:[A-Za-z0-9.'#-]+\s+){{0,5}}{_STREET_SUFFIX}\b\.?"
+    rf"(?:\s*,?\s*(?:Apt|Apartment|Suite|Ste|Unit|#)\s*[A-Za-z0-9-]+)?"
+    rf"(?:{_CITY_STATE_ZIP})?",
+    re.IGNORECASE,
+)
+POBOX_RE = re.compile(
+    rf"(?<!\w)P\.?\s*O\.?\s*Box\s+\d+(?:{_CITY_STATE_ZIP})?",
+    re.IGNORECASE,
+)
+CITY_LINE_RE = re.compile(
+    rf"(?<!\w)[A-Za-z][A-Za-z .'-]{{1,40}},\s*{_STATE}\s+\d{{5}}(?:-\d{{4}})?(?!\d)"
+)
+_DATE = (
+    r"(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|"
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|"
+    r"Dec(?:ember)?)\s+\d{1,2},?\s+\d{4})"
+)
+_DATE_RE = re.compile(_DATE, re.IGNORECASE)
+LABELED_ID_RE = re.compile(
+    rf"(?i)\b(?P<label>date of birth|birth date|born on|d\.?o\.?b\.?|"
+    rf"account|acct|routing|aba|policy|member|claim|customer|passport|"
+    rf"driver'?s license|dl)\b"
+    rf"(?:\s+(?:number|no\.?|num))?"
+    rf"\s*[:#-]?\s*"
+    rf"(?P<value>{_DATE}|[A-Za-z0-9][A-Za-z0-9./-]{{2,40}})"
+)
+_TOKEN_RE = re.compile(r"\[[A-Z]+(?:_\d+)?\]")
+_MODEL_HELP = (
+    "Automatic name detection needs its local language model. "
+    "From the doc-anonymizer folder, run: "
+    ".venv\\Scripts\\python.exe -m pip install -r requirements.txt "
+    "That download happens once. Your documents are not sent anywhere."
+)
 
 SUPPORTED_SUFFIXES = {".txt", ".md", ".csv", ".xlsx", ".docx", ".pdf"}
 MIN_TERM_LENGTH = 3
@@ -55,6 +102,7 @@ _ATTR_RE = re.compile(
 )
 _SHEET_RE = re.compile(r"(<sheet\b[^>]*?\sname=\")([^\"]*)(\")")
 _NUMERIC_RE = re.compile(r"\d+(?:\.\d+)?")
+_NAME_MODEL = None
 
 
 @dataclass
@@ -87,13 +135,25 @@ class Anonymizer:
         client_groups: list[list[str]],
         firm_groups: list[list[str]],
         terms: list[str],
+        detect_names: bool = True,
     ) -> None:
+        self.detect_names = detect_names
         self.token_sources: dict[str, list[str]] = {}
         self._explicit: list[tuple[re.Pattern[str], str, str]] = []
         self._pii_tokens: dict[str, dict[str, str]] = {
             "EMAIL": {},
             "PHONE": {},
             "SSN": {},
+            "EIN": {},
+            "CARD": {},
+            "PERSON": {},
+            "ORG": {},
+            "ADDRESS": {},
+            "DOB": {},
+            "ACCOUNT": {},
+            "ROUTING": {},
+            "PASSPORT": {},
+            "LICENSE": {},
         }
         self.replacements = 0
         self._add_groups(client_groups, "CLIENT")
@@ -156,8 +216,14 @@ class Anonymizer:
         text = self._replace_pii(text, EMAIL_RE, "EMAIL", str.casefold)
         text = self._replace_pii(text, PHONE_RE, "PHONE", _phone_key)
         text = self._replace_pii(text, SSN_RE, "SSN", lambda raw: raw)
+        text = self._replace_pii(text, EIN_RE, "EIN", lambda raw: raw)
+        text = self._replace_pii(text, CARD_RE, "CARD", lambda raw: re.sub(r"\D", "", raw), accept=_luhn_ok)
+        text = self._replace_addresses(text)
+        text = self._replace_labeled_ids(text)
         for pattern, token, _term in self._explicit:
             text = pattern.sub(lambda match, token=token: self._swap(match, token), text)
+        if self.detect_names:
+            text = self._replace_detected_names(text)
         return text
 
     def _swap(self, match: re.Match[str], token: str) -> str:
@@ -165,11 +231,13 @@ class Anonymizer:
         self._remember(token, match.group(0))
         return token
 
-    def _replace_pii(self, text: str, pattern: re.Pattern[str], kind: str, key_of) -> str:
+    def _replace_pii(self, text: str, pattern: re.Pattern[str], kind: str, key_of, accept=None) -> str:
         store = self._pii_tokens[kind]
 
         def repl(match: re.Match[str]) -> str:
             raw = match.group(0)
+            if accept is not None and not accept(raw):
+                return raw
             key = key_of(raw)
             token = store.get(key)
             if token is None:
@@ -180,6 +248,64 @@ class Anonymizer:
             return token
 
         return pattern.sub(repl, text)
+
+    def _replace_addresses(self, text: str) -> str:
+        text = self._replace_pii(text, ADDRESS_RE, "ADDRESS", _whitespace_key)
+        text = self._replace_pii(text, POBOX_RE, "ADDRESS", _whitespace_key)
+        return self._replace_pii(text, CITY_LINE_RE, "ADDRESS", _whitespace_key)
+
+    def _replace_labeled_ids(self, text: str) -> str:
+        def repl(match: re.Match[str]) -> str:
+            label = match.group("label")
+            value = match.group("value")
+            kind = _label_kind(label)
+            if kind == "DOB" and not _DATE_RE.fullmatch(value):
+                return match.group(0)
+            if kind != "DOB" and not re.search(r"\d", value):
+                return match.group(0)
+            token = self._token_for(kind, re.sub(r"\s+", "", value).casefold(), value)
+            prefix = match.group(0)[: match.start("value") - match.start()]
+            return prefix + token
+
+        return LABELED_ID_RE.sub(repl, text)
+
+    def prepare(self) -> None:
+        if self.detect_names:
+            _load_name_model()
+
+    def _replace_detected_names(self, text: str) -> str:
+        if sum(character.isalpha() for character in text) < 3:
+            return text
+        protected = [match.span() for match in _TOKEN_RE.finditer(text)]
+        masked = list(text)
+        for start, end in protected:
+            for index in range(start, end):
+                masked[index] = "X"
+        document = _load_name_model()("".join(masked))
+        spans = []
+        for entity in document.ents:
+            kind = {"PERSON": "PERSON", "ORG": "ORG"}.get(entity.label_)
+            surface = text[entity.start_char : entity.end_char]
+            if kind is None or not _usable_name(surface):
+                continue
+            if any(entity.start_char < end and entity.end_char > start for start, end in protected):
+                continue
+            spans.append((entity.start_char, entity.end_char, kind, surface))
+        updated = text
+        for start, end, kind, surface in sorted(spans, key=lambda item: item[0], reverse=True):
+            token = self._token_for(kind, surface.casefold(), surface)
+            updated = updated[:start] + token + updated[end:]
+        return updated
+
+    def _token_for(self, kind: str, key: str, surface: str) -> str:
+        store = self._pii_tokens[kind]
+        token = store.get(key)
+        if token is None:
+            token = f"[{kind}_{len(store) + 1}]"
+            store[key] = token
+        self.replacements += 1
+        self._remember(token, surface)
+        return token
 
     def mapping_payload(self) -> dict[str, object]:
         return {"warning": MAPPING_WARNING, "tokens": self.token_sources}
@@ -274,12 +400,12 @@ def run(
     anonymizer: Anonymizer,
     pdf_password: str | None = None,
 ) -> RunReport:
-    if not anonymizer.explicit_terms:
+    if not anonymizer.explicit_terms and not anonymizer.detect_names:
         raise ValueError(
-            "Add at least one client name, firm name, or other term. "
-            "Emails and phone numbers are removed as well, but names you do "
-            "not list are left in the file."
+            "Add at least one client name, firm name, or other term, "
+            "or leave automatic name detection on."
         )
+    anonymizer.prepare()
     output_dir.mkdir(parents=True, exist_ok=True)
     files = collect_files(paths, output_dir)
     if not files:
@@ -347,6 +473,10 @@ def _anonymize_file(
         elif result.replacements == 0 and not result.warnings:
             result.warnings.append(
                 "No listed names were found in the text. Pictures and scans are not read."
+            )
+        if anonymizer.detect_names and not result.errors:
+            result.warnings.append(
+                "Automatic detection can miss an unusual name, and it can also remove a word that is not a name. Read the copy before you upload it."
             )
     except Exception as exc:  # noqa: BLE001 - report per file and keep going
         result.errors.append(str(exc))
@@ -663,6 +793,14 @@ def _leftover_terms(text: str, anonymizer: Anonymizer) -> list[str]:
         found.append("a phone number")
     if SSN_RE.search(text):
         found.append("an SSN")
+    if EIN_RE.search(text):
+        found.append("an EIN")
+    if any(_luhn_ok(match.group(0)) for match in CARD_RE.finditer(text)):
+        found.append("a card number")
+    if ADDRESS_RE.search(text) or POBOX_RE.search(text) or CITY_LINE_RE.search(text):
+        found.append("an address")
+    if any(_DATE_RE.fullmatch(match.group("value")) for match in LABELED_ID_RE.finditer(text) if _label_kind(match.group("label")) == "DOB"):
+        found.append("a date of birth")
     return found
 
 
@@ -692,6 +830,63 @@ def _terms_in_bytes(data: bytes, anonymizer: Anonymizer) -> list[str]:
         if any(needle and needle in lowered for needle in needles):
             found.append(term)
     return found
+
+
+def _load_name_model():
+    global _NAME_MODEL
+    if _NAME_MODEL is not None:
+        return _NAME_MODEL
+    try:
+        import spacy
+    except ImportError as exc:
+        raise RuntimeError(_MODEL_HELP) from exc
+    try:
+        _NAME_MODEL = spacy.load("en_core_web_sm", exclude=["parser", "lemmatizer", "textcat"])
+    except OSError as exc:
+        raise RuntimeError(_MODEL_HELP) from exc
+    return _NAME_MODEL
+
+
+def _usable_name(surface: str) -> bool:
+    cleaned = surface.strip()
+    letters = [character for character in cleaned if character.isalpha()]
+    if len(letters) < 3:
+        return False
+    if cleaned.casefold() in {"client", "firm", "email", "phone", "person", "org"}:
+        return False
+    return True
+
+
+def _luhn_ok(raw: str) -> bool:
+    digits = re.sub(r"\D", "", raw)
+    if not 13 <= len(digits) <= 19:
+        return False
+    total = 0
+    for index, character in enumerate(reversed(digits)):
+        value = int(character)
+        if index % 2 == 1:
+            value *= 2
+            if value > 9:
+                value -= 9
+        total += value
+    return total % 10 == 0
+
+
+def _whitespace_key(raw: str) -> str:
+    return re.sub(r"\s+", " ", raw).casefold()
+
+
+def _label_kind(label: str) -> str:
+    folded = re.sub(r"[^a-z]", "", label.casefold())
+    if folded in {"dateofbirth", "birthdate", "bornon", "dob"}:
+        return "DOB"
+    if folded in {"routing", "aba"}:
+        return "ROUTING"
+    if folded == "passport":
+        return "PASSPORT"
+    if folded in {"driverslicense", "dl"}:
+        return "LICENSE"
+    return "ACCOUNT"
 
 
 def _phone_key(raw: str) -> str:
